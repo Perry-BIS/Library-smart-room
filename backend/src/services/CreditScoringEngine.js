@@ -21,7 +21,7 @@ class CreditScoringEngine {
         // Credit change values
         this.ACTIONS = {
             COMPLETED_RESERVATION: 20,
-            CANCELLED_RESERVATION: -5,
+            CANCELLED_RESERVATION: -3, // 15分钟内取消扣3分，15分钟前取消不扣分
             CHECKIN_ON_TIME: parseInt(process.env.CREDIT_CHECKIN_ON_TIME || 5),
             EARLY_CHECKOUT: parseInt(process.env.CREDIT_EARLY_CHECKOUT || 2),
             LATE_CHECKIN: parseInt(process.env.CREDIT_LATE_CHECKIN || -3),
@@ -118,21 +118,27 @@ class CreditScoringEngine {
     }
 
     /**
-     * Handle cancellation with 30-minute grace rule
+     * Internal cancellation rule evaluator
      */
-    async handleCancellation(reservation) {
+    async _applyCancellationRule(reservation) {
         const reservationStart = new Date(reservation.start_time || reservation.startTime || reservation.start);
         const now = new Date();
         const minutesBeforeStart = (reservationStart - now) / (1000 * 60);
 
         let creditChange = 0;
         let actionType = 'CANCELLED_EARLY';
-        let description = 'Cancelled at least 30 minutes before start; no penalty applied';
+        let description = 'Cancelled more than 15 minutes before start; no penalty applied';
 
-        if (minutesBeforeStart < 30) {
+        if (minutesBeforeStart <= 15) {
             creditChange = this.ACTIONS.CANCELLED_RESERVATION;
             actionType = 'CANCELLED_LATE';
-            description = 'Cancelled within 30 minutes of start; penalty applied';
+            description = 'Cancelled within 15 minutes of start; penalty applied';
+        }
+
+        if (minutesBeforeStart < 0) {
+            creditChange = this.ACTIONS.CANCELLED_RESERVATION;
+            actionType = 'CANCELLED_AFTER_START';
+            description = 'Cancelled after reservation start time; penalty applied';
         }
 
         await this.updateCreditScore(
@@ -164,18 +170,31 @@ class CreditScoringEngine {
 
     /**
      * Handle reservation cancellation
+     * Supports both signature:
+     *   - handleCancellation(reservation)
+     *   - handleCancellation(userId, reservationId)
      */
-    async handleCancellation(userId, reservationId) {
-        const creditChange = this.ACTIONS.CANCELLED_RESERVATION;
-        await this.updateCreditScore(
-            userId, 
-            reservationId, 
-            creditChange, 
-            'CANCELLED_RESERVATION', 
-            'Cancelled reservation'
-        );
+    async handleCancellation(userIdOrReservation, reservationId) {
+        let reservation;
 
-        return { creditChange };
+        if (typeof userIdOrReservation === 'object' && userIdOrReservation !== null) {
+            reservation = userIdOrReservation;
+        } else {
+            const userId = userIdOrReservation;
+            const id = reservationId;
+            const result = await this.db.query(
+                'SELECT * FROM reservations WHERE user_id = $1 AND id = $2',
+                [userId, id]
+            );
+
+            if (result.rows.length === 0) {
+                throw new Error('Reservation not found for cancellation');
+            }
+
+            reservation = result.rows[0];
+        }
+
+        return this._applyCancellationRule(reservation);
     }
 
     /**
